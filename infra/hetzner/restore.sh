@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Recreate main-deb from its newest snapshot, on the same IPs.
-# Set HCLOUD_SSH_KEY to a key name to avoid an emailed root password.
+# Adds every SSH key in the Hetzner project, so no root password is emailed or
+# expired. Set HCLOUD_SSH_KEY to a key name to add only that one.
 set -euo pipefail
 
 SERVER=main-deb
@@ -13,6 +14,8 @@ args=(--name "$SERVER" --image "$(jq -r .id <<<"$snapshot")"
   --primary-ipv4 "$(label ipv4)" --primary-ipv6 "$(label ipv6)")
 firewalls="$(label firewalls)"
 for firewall in ${firewalls//_/ }; do args+=(--firewall "$firewall"); done
-[[ -z "${HCLOUD_SSH_KEY:-}" ]] || args+=(--ssh-key "$HCLOUD_SSH_KEY")
+keys="${HCLOUD_SSH_KEY:-$(hcloud ssh-key list -o noheader -o columns=name)}"
+[[ -n "$keys" ]] || { echo "no SSH key in the Hetzner project" >&2; exit 1; }
+while read -r key; do args+=(--ssh-key "$key"); done <<<"$keys"
 
 hcloud server create "${args[@]}"
