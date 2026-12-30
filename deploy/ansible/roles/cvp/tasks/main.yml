@@ -42,20 +42,43 @@
   register: bootstrap
   changed_when: "'added' in bootstrap.stdout"
 
+# Built before `up`, which needs it for the collector. Cached layers make
+# repeat builds a no-op, so this never reports a change.
+- name: Build project image
+  ansible.builtin.command:
+    cmd: docker compose build cvp
+    chdir: "{{ cvp_app_dir }}"
+  changed_when: false
+
+# The collector needs a Deribit API key, added to .env on the host by hand.
+- name: Look for the Deribit API key
+  ansible.builtin.command:
+    cmd: grep -cE '^CLIENT_(ID|SECRET)=.+' .env
+    chdir: "{{ cvp_app_dir }}"
+  register: deribit_key
+  changed_when: false
+  failed_when: deribit_key.rc > 1
+
+- name: Turn the collector on
+  ansible.builtin.lineinfile:
+    path: "{{ cvp_app_dir }}/.env"
+    regexp: ^COMPOSE_PROFILES=
+    line: COMPOSE_PROFILES=collector
+  when: deribit_key.stdout == "2"
+
+- name: Say why the collector is off
+  ansible.builtin.debug:
+    msg: >-
+      Collector not enabled: add CLIENT_ID and CLIENT_SECRET to
+      {{ cvp_app_dir }}/.env on the host, then deploy again.
+  when: deribit_key.stdout != "2"
+
 - name: Start the stack
   community.docker.docker_compose_v2:
     project_src: "{{ cvp_app_dir }}"
     state: present
     pull: missing
     remove_orphans: true
-
-# Tools-profile image for `docker compose run --rm cvp ...`. Cached layers
-# make repeat builds a no-op, so this never reports a change.
-- name: Build project image
-  ansible.builtin.command:
-    cmd: docker compose build cvp
-    chdir: "{{ cvp_app_dir }}"
-  changed_when: false
 
 # Airflow listens on 127.0.0.1 only; reach it through an SSH tunnel.
 - name: Check Airflow on the host's loopback
