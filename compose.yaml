@@ -40,6 +40,20 @@ x-airflow-common: &airflow-common
     airflow-init:
       condition: service_completed_successfully
 
+# Project image (py/).
+x-cvp: &cvp
+  build:
+    context: ./py
+  image: cvp/py:dev
+
+x-collector-env: &collector-env
+  S3_ENDPOINT_URL: http://seaweedfs:8333
+  COLLECTOR_S3_ACCESS_KEY: ${COLLECTOR_S3_ACCESS_KEY:?run infra/bootstrap.sh}
+  COLLECTOR_S3_SECRET_KEY: ${COLLECTOR_S3_SECRET_KEY:?run infra/bootstrap.sh}
+  # Deribit API key. Empty is fine for everything except the collector.
+  CLIENT_ID: ${CLIENT_ID:-}
+  CLIENT_SECRET: ${CLIENT_SECRET:-}
+
 services:
   postgres:
     image: postgres:${POSTGRES_IMAGE_TAG:-17.6}
@@ -133,14 +147,29 @@ services:
     <<: *airflow-common
     command: dag-processor
 
-  # Project image (py/): collector and transform workers run from this.
-  # Not a long-running service; use `docker compose run --rm cvp <cmd>`.
+  # Takes a chain snapshot every 5 minutes. Off unless the `collector` profile
+  # is on: only the VPS should run it (COMPOSE_PROFILES=collector in its .env).
+  collector:
+    <<: *cvp
+    command: ["collector", "snapshot"]
+    profiles: ["collector"]
+    restart: unless-stopped
+    environment: *collector-env
+    depends_on:
+      seaweedfs-init:
+        condition: service_completed_successfully
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # Same image, for one-off commands: `docker compose run --rm cvp <cmd>`.
   cvp:
-    build:
-      context: ./py
-    image: cvp/py:dev
+    <<: *cvp
     profiles: ["tools"]
     environment:
+      <<: *collector-env
       POSTGRES_HOST: postgres
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -148,6 +177,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      seaweedfs-init:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:

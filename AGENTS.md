@@ -7,7 +7,7 @@ The repo has two halves that share one Postgres database:
 
 - **`cpp/`** is the low-latency C++20 services. Today that is the market data
   gateway.
-- **`py/`** is Python tooling: a Deribit REST client and trades dump, and later
+- **`py/`** is Python tooling: the raw data collector, and later
   research and backtesting.
 
 The C++ gateway reads the instrument universe from `security_master` once at
@@ -52,7 +52,8 @@ it, say so and offer to update the doc. If you can't read it, say so.
     ├── src/shawlynot/quant/
     │   ├── config.py         env-based Settings
     │   ├── db/               security_master schema.sql
-    │   └── deribit/          async REST client, trades_dump CLI
+    │   ├── collector/        trade backfill and chain snapshots into the raw bucket
+    │   └── deribit/          async REST client
     └── tests/                pytest suite + Deribit JSON fixtures
 ```
 
@@ -103,6 +104,8 @@ Run these from the repo root:
 ```bash
 ./infra/bootstrap.sh                         # once: generated secrets into .env
 docker compose build && docker compose up -d # Airflow UI on :8080, S3 on :8333, Postgres on :5432 (localhost only)
+docker compose run --rm cvp collector trades --days 90   # backfill finished days into raw/
+docker compose run --rm cvp collector snapshot --once    # one chain snapshot (needs CLIENT_ID/SECRET)
 ```
 
 S3 access is open (no IAM): any client can read and write any bucket. Once the
@@ -132,6 +135,18 @@ ssh -N -L 8080:localhost:8080 root@shawlynot.dev
 Then browse to http://localhost:8080 (no login). Stop the
 local stack first, since it uses the same port.
 
+The snapshot collector runs only where `.env` has `COMPOSE_PROFILES=collector`.
+Ansible sets that on the VPS once `CLIENT_ID` and `CLIENT_SECRET` have been
+added to `/opt/cvp/.env` by hand.
+
+To copy the raw bucket from the VPS, tunnel its S3 port to a spare local port
+and sync through both (use any non-empty AWS credentials; S3 access is open):
+
+```bash
+ssh -N -L 18333:localhost:8333 root@shawlynot.dev
+aws s3 sync --endpoint-url http://localhost:18333 s3://raw ./data/raw
+```
+
 ### Python
 
 Run these from `py/`:
@@ -140,7 +155,7 @@ Run these from `py/`:
 uv sync --extra dev
 uv run pytest
 uv run ruff check . && uv run mypy
-uv run deribit-trades-dump --days 7          # save raw BTC trades under data/raw
+uv run collector trades --days 1 --out data/raw
 ```
 
 ## Conventions
