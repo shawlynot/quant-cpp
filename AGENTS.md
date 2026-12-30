@@ -7,19 +7,34 @@ The repo has two halves that share one Postgres database:
 
 - **`cpp/`** is the low-latency C++20 services. Today that is the market data
   gateway.
-- **`py/`** is Python tooling: reference-data ingest, and later research and
-  backtesting.
+- **`py/`** is Python tooling: a Deribit REST client and trades dump, and later
+  research and backtesting.
 
-Python writes the instrument universe into `security_master`. The C++ gateway
-reads it once at startup and then streams ticks for those instruments.
+The C++ gateway reads the instrument universe from `security_master` once at
+startup and then streams ticks for those instruments. Nothing populates it at
+present: reference-data ingest is to be rewritten in Airflow.
+
+## Pipeline plan
+
+The plan for the data pipeline is a Claude Doc:
+https://claude.ai/artifact/UDqqK2LKHox3DL6ZWFawbP
+
+Before changing anything under `py/`, `dags/`, `infra/`, `deploy/` or
+`compose.yaml`, read it with the Claude Docs tools (not web fetch). The doc is
+the source of truth for scope and schedule. If the code needs to differ from
+it, say so and offer to update the doc. If you can't read it, say so.
 
 ## Layout
 
 ```
 .
 ├── AGENTS.md                 this file
-├── CLAUDE.md                 pulls in the private design docs (.claude/docs_private/)
 ├── .env                      local secrets / config (gitignored; never commit or log)
+├── .env.example              variable names for .env; generated ones filled by infra/bootstrap.sh
+├── compose.yaml              local stack: Postgres, SeaweedFS (S3), Airflow
+├── infra/                    bootstrap.sh (generated secrets), Postgres init scripts
+├── dags/                     Airflow DAGs (mounted read-only into the Airflow containers)
+├── deploy/ansible/           playbook for the demo VPS (Docker; no public ports)
 ├── cpp/                      C++ project root (CMake source dir)
 │   ├── CMakeLists.txt        top-level build: quant_marketdata lib + quant_cpp exe
 │   ├── setup.sh              configure cpp/build and symlink compile_commands.json
@@ -36,8 +51,8 @@ reads it once at startup and then streams ticks for those instruments.
     ├── pyproject.toml
     ├── src/shawlynot/quant/
     │   ├── config.py         env-based Settings
-    │   ├── db/               security_master schema.sql + repository functions
-    │   └── deribit/          async REST client, typed models, reference_ingest CLI
+    │   ├── db/               security_master schema.sql
+    │   └── deribit/          async REST client, trades_dump CLI
     └── tests/                pytest suite + Deribit JSON fixtures
 ```
 
@@ -81,6 +96,42 @@ ctest --test-dir build                       # GoogleTest via gtest_discover_tes
 - Build dirs (`build/`, `build-debug/`) and `compile_commands.json` are
   gitignored.
 
+### Local stack (Docker Compose)
+
+Run these from the repo root:
+
+```bash
+./infra/bootstrap.sh                         # once: generated secrets into .env
+docker compose build && docker compose up -d # Airflow UI on :8080, S3 on :8333, Postgres on :5432 (localhost only)
+```
+
+S3 access is open (no IAM): any client can read and write any bucket. Once the
+images are pulled, `up` needs no network.
+
+### Demo VPS (Ansible)
+
+Run these from `deploy/ansible/` (needs `uv tool install ansible-core`):
+
+```bash
+ansible-galaxy collection install -r requirements.yml
+ansible-playbook site.yml                    # base → docker → cvp
+ansible-playbook site.yml --tags cvp         # redeploy the working tree only
+```
+
+Ships the working tree (committed or not) to `/opt/cvp`. `.env` there is
+generated on the host and never copied from your machine. No service is
+published to the internet: ports bind to `127.0.0.1` on the host.
+
+To reach Airflow on the VPS, open an SSH tunnel from your PC and leave it
+running:
+
+```bash
+ssh -N -L 8080:localhost:8080 root@shawlynot.dev
+```
+
+Then browse to http://localhost:8080 (no login). Stop the
+local stack first, since it uses the same port.
+
 ### Python
 
 Run these from `py/`:
@@ -89,7 +140,7 @@ Run these from `py/`:
 uv sync --extra dev
 uv run pytest
 uv run ruff check . && uv run mypy
-uv run deribit-reference-ingest              # fetch BTC options/futures → upsert security_master
+uv run deribit-trades-dump --days 7          # save raw BTC trades under data/raw
 ```
 
 ## Conventions

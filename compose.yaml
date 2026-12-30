@@ -1,0 +1,155 @@
+# CVP local stack: Postgres, SeaweedFS (S3), Airflow (LocalExecutor).
+#
+# First run:   ./infra/bootstrap.sh        (generated secrets into .env)
+#              docker compose build && docker compose up -d
+# Offline:     once images are pulled/built, `up` needs no network.
+#
+# Secrets come from .env via interpolation; nothing secret is committed.
+# Image tags are pinned; bump them deliberately.
+# Published ports bind to CVP_BIND (default 127.0.0.1, this machine only).
+# On the VPS, reach Airflow over an SSH tunnel (see AGENTS.md).
+
+name: cvp
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:${AIRFLOW_IMAGE_TAG:-3.1.3-python3.12}
+  # Come back after a Docker restart or reboot. airflow-init overrides this.
+  restart: unless-stopped
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?run infra/bootstrap.sh}@postgres:5432/airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?run infra/bootstrap.sh}
+    # Every UI user is admin, no login screen. The UI is only reachable from
+    # this machine (or over an SSH tunnel to it).
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    # URL the browser uses; the same locally and through the SSH tunnel.
+    AIRFLOW__API__BASE_URL: ${AIRFLOW_BASE_URL:-http://localhost:8080}
+    # Object store, as seen from inside the compose network.
+    S3_ENDPOINT_URL: http://seaweedfs:8333
+    COLLECTOR_S3_ACCESS_KEY: ${COLLECTOR_S3_ACCESS_KEY:?run infra/bootstrap.sh}
+    COLLECTOR_S3_SECRET_KEY: ${COLLECTOR_S3_SECRET_KEY:?run infra/bootstrap.sh}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - airflow-logs:/opt/airflow/logs
+  depends_on: &airflow-depends
+    postgres:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_IMAGE_TAG:-17.6}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DATABASE:?set in .env}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?run infra/bootstrap.sh}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Init scripts run once, on an empty data volume, in name order.
+      - ./infra/postgres/00-airflow-db.sh:/docker-entrypoint-initdb.d/00-airflow-db.sh:ro
+      - ./py/src/shawlynot/quant/db/schema.sql:/docker-entrypoint-initdb.d/10-security-master.sql:ro
+    ports:
+      - "${CVP_BIND:-127.0.0.1}:${CVP_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      retries: 20
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:${SEAWEEDFS_IMAGE_TAG:-3.97}
+    restart: unless-stopped
+    # No -s3.config: with no identities the S3 gateway allows every request
+    # on every bucket. Local only; add IAM back before exposing this port.
+    command: >
+      server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0
+      -s3 -s3.port=8333
+    volumes:
+      - seaweed-data:/data
+    ports:
+      - "${CVP_BIND:-127.0.0.1}:${CVP_S3_PORT:-8333}:8333"
+    healthcheck:
+      # Master and filer both up; buckets live in the filer.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9333/cluster/status >/dev/null && wget -qO- http://localhost:8888/ >/dev/null"]
+      interval: 5s
+      retries: 30
+
+  # One-shot: create the buckets. Safe to re-run; existing buckets are kept.
+  # `weed shell` exits 0 even when a command fails, so check its output.
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:${SEAWEEDFS_IMAGE_TAG:-3.97}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        sh_weed() { echo "$$1" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>&1; }
+        existing="$$(sh_weed s3.bucket.list)"
+        for b in raw lake; do
+          echo "$$existing" | grep -qw "$$b" && { echo "bucket $$b exists"; continue; }
+          out="$$(sh_weed "s3.bucket.create -name $$b")"
+          echo "$$out"
+          echo "$$out" | grep -qi error && exit 1
+        done
+        final="$$(sh_weed s3.bucket.list)"
+        echo "$$final"
+        for b in raw lake; do echo "$$final" | grep -qw "$$b" || { echo "missing bucket $$b"; exit 1; }; done
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-init:
+    <<: *airflow-common
+    command: ["bash", "-c", "airflow db migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "${CVP_BIND:-127.0.0.1}:${CVP_AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/version"]
+      interval: 10s
+      retries: 30
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      <<: *airflow-depends
+      seaweedfs-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+
+  # Project image (py/): collector and transform workers run from this.
+  # Not a long-running service; use `docker compose run --rm cvp <cmd>`.
+  cvp:
+    build:
+      context: ./py
+    image: cvp/py:dev
+    profiles: ["tools"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  seaweed-data:
+  airflow-logs:

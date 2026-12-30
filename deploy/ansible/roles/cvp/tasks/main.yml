@@ -1,0 +1,92 @@
+- name: Create app directory
+  ansible.builtin.file:
+    path: "{{ cvp_app_dir }}"
+    state: directory
+    mode: "0755"
+
+# Ships the working tree as it is (committed or not): only what the stack
+# needs. .env and anything else on the host outside these paths is kept.
+- name: Sync project files
+  ansible.posix.synchronize:
+    src: "{{ playbook_dir }}/../../"
+    dest: "{{ cvp_app_dir }}/"
+    delete: true
+    owner: false
+    group: false
+    rsync_opts:
+      - --exclude=.venv/
+      - --exclude=__pycache__/
+      - --exclude=.*_cache/
+      - --include=compose.yaml
+      - --include=infra/***
+      - --include=dags/***
+      - --include=py/***
+      - --exclude=*
+
+# Secrets are generated on the host and never leave it.
+- name: Seed .env with Postgres credentials (first run only)
+  ansible.builtin.copy:
+    dest: "{{ cvp_app_dir }}/.env"
+    mode: "0600"
+    force: false
+    content: |
+      POSTGRES_USER=cvp
+      POSTGRES_DATABASE=cvp
+      POSTGRES_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+  no_log: true
+
+- name: Generate remaining secrets
+  ansible.builtin.command:
+    cmd: ./infra/bootstrap.sh
+    chdir: "{{ cvp_app_dir }}"
+  register: bootstrap
+  changed_when: "'added' in bootstrap.stdout"
+
+- name: Start the stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ cvp_app_dir }}"
+    state: present
+    pull: missing
+    remove_orphans: true
+
+# Tools-profile image for `docker compose run --rm cvp ...`. Cached layers
+# make repeat builds a no-op, so this never reports a change.
+- name: Build project image
+  ansible.builtin.command:
+    cmd: docker compose build cvp
+    chdir: "{{ cvp_app_dir }}"
+  changed_when: false
+
+# Airflow listens on 127.0.0.1 only; reach it through an SSH tunnel.
+- name: Check Airflow on the host's loopback
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/api/v2/version
+  register: version
+  until: version.status == 200
+  retries: 30
+  delay: 10
+
+# Cleanup for hosts deployed when Airflow was public behind nginx.
+- name: Remove the public Airflow URL from .env
+  ansible.builtin.lineinfile:
+    path: "{{ cvp_app_dir }}/.env"
+    regexp: ^AIRFLOW_BASE_URL=
+    state: absent
+
+- name: Remove the nginx site
+  ansible.builtin.file:
+    path: "/etc/nginx/{{ item }}/cvp"
+    state: absent
+  loop: [sites-enabled, sites-available]
+
+- name: Gather service facts
+  ansible.builtin.service_facts:
+
+- name: Stop public web services (closes ports 80 and 443)
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: [nginx.service, certbot.timer]
+  when: item in ansible_facts.services or item.endswith('.timer')
+  failed_when: false

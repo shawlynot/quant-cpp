@@ -36,16 +36,30 @@ class DeribitClient:
             raise DeribitAPIError(method, body["error"])
         return body["result"]
 
-    async def get_instruments(
+    async def get_last_trades_by_currency_and_time(
         self,
-        currency: str = "BTC",
-        kind: str = "option",
-        expired: bool = False,
-    ) -> list[dict[str, Any]]:
-        """`GET /public/get_instruments` — instrment reference data."""
-        result: list[dict[str, Any]] = await self._get(
-            "get_instruments",
-            {"currency": currency, "kind": kind, "expired": str(expired).lower()},
+        currency: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        kind: str = "any",
+        count: int = 1000,
+    ) -> dict[str, Any]:
+        """`GET /public/get_last_trades_by_currency_and_time`, oldest first.
+
+        Returns the raw result (`trades`, `has_more`) untouched so callers can
+        land it as-is. Use the `history.deribit.com` base URL for backfills.
+        """
+        result: dict[str, Any] = await self._get(
+            "get_last_trades_by_currency_and_time",
+            {
+                "currency": currency,
+                "kind": kind,
+                "start_timestamp": start_ms,
+                "end_timestamp": end_ms,
+                "count": count,
+                "sorting": "asc",
+            },
         )
         return result
 

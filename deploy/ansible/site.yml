@@ -1,0 +1,17 @@
+# Deploy the CVP demo stack to the VPS.
+#
+#   ansible-galaxy collection install -r requirements.yml
+#   ansible-playbook site.yml            # from deploy/ansible/
+#
+# base:   packages
+# docker: Docker Engine + compose plugin from Docker's apt repo
+# cvp:    ship the code, seed .env, build, up
+#
+# Nothing is published to the internet. Reach Airflow over an SSH tunnel:
+#   ssh -N -L 8080:localhost:8080 root@shawlynot.dev
+- name: CVP demo stack
+  hosts: cvp
+  roles:
+    - { role: base, tags: [base] }
+    - { role: docker, tags: [docker] }
+    - { role: cvp, tags: [cvp] }

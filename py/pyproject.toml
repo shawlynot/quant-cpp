@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-deribit-reference-ingest = "shawlynot.quant.deribit.reference_ingest:main"
+deribit-trades-dump = "shawlynot.quant.deribit.trades_dump:main"
 
 [project.optional-dependencies]
 dev = [

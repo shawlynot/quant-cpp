@@ -1,0 +1,6 @@
+all:
+  children:
+    cvp:
+      hosts:
+        shawlynot.dev:
+          ansible_user: root
